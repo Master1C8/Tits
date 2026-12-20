@@ -609,6 +609,22 @@
     });
   }
 
+  // Stop waiting even when a shared preflight or transport ignores cancellation.
+  async function waitForRun(pending, signal) {
+    if (!signal) return pending;
+    let cancel;
+    const cancelled = new Promise((_, reject) => {
+      cancel = () => reject(new DOMException("Aborted", "AbortError"));
+      if (signal.aborted) cancel();
+      else signal.addEventListener("abort", cancel, { once: true });
+    });
+    try {
+      return await Promise.race([cancelled, pending]);
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
   function throwIfAborted(signal) {
     if (signal && signal.aborted) throw new DOMException("Aborted", "AbortError");
   }
@@ -736,7 +752,7 @@
           context.metrics.helper_requests += 1;
           if (context.batchSize > 1) context.metrics.batch_requests += 1;
         }
-        const translated = await selectedProvider.translateChunk({
+        const translated = await waitForRun(selectedProvider.translateChunk({
           text, language, sourceLanguage: SOURCE_LANGUAGE, signal,
           requestContext: context.requestContext || "",
           metrics: context.metrics || null,
@@ -750,7 +766,7 @@
             } : undefined }
           }),
           decodeHtmlEntities
-        });
+        }), signal);
         if (providerUsesOpenAICompatible(provider) && core.isProviderRefusal(translated)) {
           const refusal = new Error("The provider declined to translate this passage");
           refusal.code = "openai_refused_translation";
@@ -1460,7 +1476,7 @@
       && settings.language !== SOURCE_LANGUAGE
       && !siteTranslationConfig(settings.language);
     if (needsSiteTranslationConfig) {
-      await ensureSiteTranslationConfig(settings.language);
+      await waitForRun(ensureSiteTranslationConfig(settings.language), runAbortController.signal);
     }
     throwIfAborted(runAbortController.signal);
     if (clearSourceLanguageTranslationState()) return;
@@ -1468,7 +1484,7 @@
       const connection = openAICompatibleConnection();
       const status = openAICompatibleStatus && openAICompatibleStatus.preset === connection.preset
         && openAICompatibleStatus.baseURL === connection.baseURL
-        ? openAICompatibleStatus : await refreshOpenAICompatibleStatus();
+        ? openAICompatibleStatus : await waitForRun(refreshOpenAICompatibleStatus(), runAbortController.signal);
       throwIfAborted(runAbortController.signal);
       if (!status) {
         setStatus("Configure the OpenAI-compatible provider first");
@@ -2145,7 +2161,11 @@
     settings.autoTranslate = autoCheckbox.checked;
     syncTranslateTrigger();
     if (languageChanged || providerChanged) invalidateAppliedTranslations();
-    if (languageChanged && translationTargetsSourceLanguage() && abortController) abortController.abort();
+    if (languageChanged) {
+      if (abortController) abortController.abort();
+      lastFailedJobs = [];
+      retryButton.disabled = true;
+    }
     clearSourceLanguageTranslationState();
     saveSettings();
     if ((languageChanged || providerChanged) && providerUsesOpenAICompatible(settings.provider)
